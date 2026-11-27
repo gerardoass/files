@@ -1,0 +1,17 @@
+{
+  "name": "whatsapp-keyword-notifier",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WhatsApp keyword notification bot using Baileys",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.18",
+    "pino": "^9.6.0"
+  }
+}
