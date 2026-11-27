@@ -10,32 +10,37 @@ const pino = require("pino");
 
 // ================= CONFIGURACIÓN =================
 
-// 1. RECEPCIONISTA: número que recibirá las alertas.
-const RECEPTIONIST_NUMBER = "51985505735";
+// Configura estos valores en las variables de entorno de Wispbyte.
+const RECEPTIONIST_NUMBER = process.env.RECEPTIONIST_NUMBER || "51985505735";
+const USER_PHONE_NUMBER = process.env.USER_PHONE_NUMBER || "51985505735";
 
-// 2. USUARIO: cuenta que se vinculará y cuyos mensajes
-// recibidos serán revisados.
-const USER_PHONE_NUMBER = "51925542862";
-
-// Palabras que activan la notificación.
 const KEYWORDS = [
-  "hola", "buenas", "urgente", "pedido",
-  "Hola", "Buenas", "Urgente", "Pedido",
-  "Temu", "temu", "TEMU",
-  "repartidor", "Repartidor", "REPARTIDOR",
-  "delivery", "Delivery", "DELIVERY"
+  "hola",
+  "buenas",
+  "urgente",
+  "pedido",
+  "temu",
+  "repartidor",
+  "delivery",
+  "Hola",
+  "Buenas",
+  "Urgente",
+  "Pedido",
+  "Temu",
+  "Repartidor",
+  "Delivery"
 ];
 
-// Mensaje enviado al recepcionista.
+// Mensaje que recibirá el recepcionista.
 const NOTIFICATION_TEMPLATE =
-  '📩 Nuevo mensaje de WhatsApp\nDe: {sender}\nMensaje: Mamá ya llegó el pedido de Temu dile a tu amigo si lo puede recibir';
+  "📩 Nuevo mensaje de WhatsApp\nDe: {sender}\nMensaje: Mamá ya llegó el pedido de Temu dile a tu amigo si lo puede recibir";
 
-// Evita notificar repetidamente por el mismo mensaje.
+// ================================================
+
+const logger = pino({ level: "warn" });
+
 const processedMessages = new Set();
-
-// =================================================
-
-const logger = pino({ level: "silent" });
+const pendingMessages = new Set();
 
 let reconnectTimer = null;
 let isStarting = false;
@@ -66,6 +71,7 @@ function extractText(message) {
 
 function normalizeNumber(jid) {
   if (!jid) return "desconocido";
+
   return jid.split("@")[0].split(":")[0];
 }
 
@@ -80,13 +86,49 @@ function containsKeyword(text) {
 function validateNumber(number, label) {
   if (!/^\d{8,15}$/.test(number)) {
     throw new Error(
-      `Configura correctamente ${label}: utiliza el código de país y solo dígitos.`
+      `Configura correctamente ${label} en las variables de entorno de Wispbyte. Usa el código de país y solo dígitos.`
     );
   }
 }
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function scheduleReconnect() {
+  if (shouldStop || reconnectTimer) return;
+
+  console.log("🔁 Reconectando en 5 segundos...");
+
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+
+    startBot().catch((error) => {
+      console.error("❌ Error al reconectar:", error.message);
+    });
+  }, 5000);
+}
+
+function logDisconnectError(error, statusCode) {
+  console.error("========== DETALLES DE DESCONEXIÓN ==========");
+  console.error("Código:", statusCode ?? "desconocido");
+  console.error("Nombre:", error?.name ?? "desconocido");
+  console.error("Mensaje:", error?.message ?? "Sin mensaje");
+
+  if (error?.output) {
+    console.error("Código de salida:", error.output.statusCode);
+    console.error("Respuesta:", error.output.payload);
+  }
+
+  if (error?.data) {
+    console.error("Datos adicionales:", error.data);
+  }
+
+  if (error?.stack) {
+    console.error("Stack:", error.stack);
+  }
+
+  console.error("==============================================");
 }
 
 async function startBot() {
@@ -104,16 +146,19 @@ async function startBot() {
     let version;
 
     try {
-      ({ version } = await fetchLatestBaileysVersion());
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+
+      console.log("📦 Versión de WhatsApp:", version.join("."));
     } catch (error) {
       console.log(
         "⚠️ No se pudo consultar la última versión de WhatsApp."
       );
-      version = undefined;
+      console.log("Detalle:", error.message);
     }
 
     const sock = makeWASocket({
-      version,
+      ...(version ? { version } : {}),
       auth: state,
       logger,
       printQRInTerminal: false,
@@ -124,18 +169,16 @@ async function startBot() {
 
     sock.ev.on("creds.update", saveCreds);
 
-    // Control para solicitar el código una sola vez.
     let pairingCodeRequested = false;
     let pairingCodeInProgress = false;
+    let socketClosed = false;
 
-    // Estado de conexión y emparejamiento.
     sock.ev.on("connection.update", async (update) => {
       const { connection, lastDisconnect } = update;
 
       if (connection === "connecting") {
         console.log("🔄 Conectando con WhatsApp...");
 
-        // Solicitar código cuando la cuenta todavía no está vinculada.
         if (
           !state.creds.registered &&
           !pairingCodeRequested &&
@@ -146,14 +189,19 @@ async function startBot() {
           try {
             await delay(1500);
 
-            if (shouldStop || state.creds.registered) {
-              pairingCodeInProgress = false;
+            if (
+              shouldStop ||
+              socketClosed ||
+              state.creds.registered
+            ) {
               return;
             }
 
             const code = await sock.requestPairingCode(
               USER_PHONE_NUMBER
             );
+
+            if (socketClosed || shouldStop) return;
 
             pairingCodeRequested = true;
 
@@ -170,7 +218,6 @@ async function startBot() {
             );
             console.log("Introduce el código mostrado arriba.");
             console.log("================================\n");
-
           } catch (error) {
             console.error(
               "❌ No se pudo generar el código:",
@@ -185,72 +232,106 @@ async function startBot() {
       if (connection === "open") {
         console.log("✅ WhatsApp conectado correctamente.");
         console.log("🤖 Sistema de alertas activo.");
-        console.log(`👤 Usuario vinculado: ${USER_PHONE_NUMBER}`);
-        console.log(`📨 Recepcionista: ${RECEPTIONIST_NUMBER}`);
+        console.log("👤 Cuenta supervisada conectada.");
+        console.log("📨 Recepcionista configurado.");
         console.log("🔎 Esperando mensajes...");
       }
 
       if (connection === "close") {
+        socketClosed = true;
+
+        const disconnectError = lastDisconnect?.error;
+
         const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
+          disconnectError?.output?.statusCode ??
+          disconnectError?.data?.statusCode;
 
         const loggedOut =
           statusCode === DisconnectReason.loggedOut;
 
-        console.log(
-          "⚠️ Conexión cerrada. Código:",
-          statusCode ?? "desconocido"
-        );
+        console.log("⚠️ Conexión cerrada.");
+
+        logDisconnectError(disconnectError, statusCode);
 
         isStarting = false;
 
         if (loggedOut) {
           console.log(
-            "🔒 Sesión cerrada. Será necesario vincular nuevamente."
+            "🔒 WhatsApp rechazó o cerró la sesión."
           );
+          console.log(
+            "⚠️ Será necesario revisar la sesión y vincular nuevamente si corresponde."
+          );
+          console.log(
+            "No se repetirá la vinculación automáticamente."
+          );
+
           return;
         }
 
         if (!shouldStop) {
-          console.log("🔁 Reconectando en 5 segundos...");
-
-          clearTimeout(reconnectTimer);
-
-          reconnectTimer = setTimeout(() => {
-            startBot().catch((error) => {
-              console.error(
-                "❌ Error al reconectar:",
-                error.message
-              );
-            });
-          }, 5000);
+          scheduleReconnect();
         }
       }
     });
 
-    // Revisión de mensajes recibidos por la cuenta vinculada.
+    // ============== MENSAJES ENTRANTES ==============
+
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify") return;
 
       for (const msg of messages) {
-        try {
-          if (!msg.message || msg.key.fromMe) continue;
+        const messageId = msg.key?.id;
+        const remoteJid = msg.key?.remoteJid;
 
-          const messageId = msg.key.id;
+        try {
+          if (!msg.message || msg.key?.fromMe) continue;
+          if (!messageId || !remoteJid) continue;
 
           if (
-            !messageId ||
-            processedMessages.has(messageId)
+            remoteJid === "status@broadcast" ||
+            remoteJid.endsWith("@broadcast")
           ) {
             continue;
           }
 
-          const text = extractText(msg.message);
+          // Evita duplicados incluso si llegan de distintos chats.
+          const uniqueId = `${remoteJid}:${messageId}`;
 
-          if (!text || !containsKeyword(text)) continue;
+          if (
+            processedMessages.has(uniqueId) ||
+            pendingMessages.has(uniqueId)
+          ) {
+            continue;
+          }
 
-          processedMessages.add(messageId);
+          const messageText = extractText(msg.message);
 
+          if (!messageText || !containsKeyword(messageText)) {
+            continue;
+          }
+
+          pendingMessages.add(uniqueId);
+
+          const sender = normalizeNumber(
+            msg.key.participant || remoteJid
+          );
+
+          const destinationJid =
+            `${RECEPTIONIST_NUMBER}@s.whatsapp.net`;
+
+          const notification = NOTIFICATION_TEMPLATE.replace(
+            "{sender}",
+            sender
+          );
+
+          await sock.sendMessage(destinationJid, {
+            text: notification,
+          });
+
+          processedMessages.add(uniqueId);
+
+          // Mantiene limitado el tamaño de la memoria.
           if (processedMessages.size > 1000) {
             const oldest =
               processedMessages.values().next().value;
@@ -258,64 +339,55 @@ async function startBot() {
             processedMessages.delete(oldest);
           }
 
-          const sender = normalizeNumber(
-            msg.key.participant || msg.key.remoteJid
-          );
-
-          const destinationJid =
-            `${RECEPTIONIST_NUMBER}@s.whatsapp.net`;
-
-          const notification = NOTIFICATION_TEMPLATE
-            .replace("{sender}", sender)
-            .replace("{message}", text.slice(0, 1500));
-
-          await sock.sendMessage(destinationJid, {
-            text: notification,
-          });
-
           console.log(
-            `📨 Alerta enviada al recepcionista. Remitente: ${sender}`
+            `📨 Alerta enviada correctamente. Remitente: ${sender}`
           );
-
         } catch (error) {
           console.error(
             "❌ Error procesando mensaje:",
             error.message
           );
+        } finally {
+          if (messageId && remoteJid) {
+            pendingMessages.delete(`${remoteJid}:${messageId}`);
+          }
         }
       }
     });
-
   } catch (error) {
-    console.error(
-      "❌ No se pudo iniciar el bot:",
-      error.message
-    );
+    console.error("❌ No se pudo iniciar el bot:", error.message);
 
     isStarting = false;
 
     if (!shouldStop) {
-      clearTimeout(reconnectTimer);
-
-      reconnectTimer = setTimeout(() => {
-        startBot();
-      }, 5000);
+      scheduleReconnect();
     }
   }
 }
 
-// Cierre seguro.
-process.on("SIGINT", () => {
-  console.log("\nDeteniendo el bot...");
-  shouldStop = true;
-  clearTimeout(reconnectTimer);
-  process.exit(0);
-});
+// ================= CIERRE SEGURO =================
 
-process.on("SIGTERM", () => {
+function stopBot() {
+  if (shouldStop) return;
+
+  console.log("\n🛑 Deteniendo el bot...");
+
   shouldStop = true;
+  isStarting = false;
+
   clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+
   process.exit(0);
-});
+}
+
+process.on("SIGINT", stopBot);
+process.on("SIGTERM", stopBot);
+
+// ================= INICIAR =================
+
+console.log("================================");
+console.log("🤖 INICIANDO BOT DE WHATSAPP");
+console.log("================================");
 
 startBot();
